@@ -1,0 +1,14 @@
+# 构建输出与本地数据（含密钥/口令密文/日志）
+/dist/
+# 演示环境（本地 MariaDB、种子数据、文章素材）
+/demo/
+# 运行数据（如直接在源码目录运行）
+/data/
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.idea/
+.vscode/

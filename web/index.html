@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据新鲜度工作台</title>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">鲜</div>
+    <div>
+      <h1>数据新鲜度工作台</h1>
+      <div class="sub">数据库最新数据距今多久，一眼看清</div>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <div class="clock" id="serverClock">--:--:--</div>
+    <nav class="tabs">
+      <button class="tab active" data-view="dashboard">监控看板</button>
+      <button class="tab" data-view="config">配置管理</button>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <!-- 看板 -->
+  <section id="view-dashboard" class="view">
+    <div class="toolbar">
+      <div class="summary" id="summary"></div>
+      <div class="toolbar-right">
+        <span class="muted" id="lastCheck">尚未检测</span>
+        <button class="btn primary" id="btnCheck">立即检测</button>
+      </div>
+    </div>
+    <div class="cards" id="cards"></div>
+    <div class="empty" id="dashEmpty" hidden>
+      <h3>还没有监控项</h3>
+      <p>到「配置管理」里连接数据库、选择要监控的表和时间列。</p>
+      <button class="btn primary" id="btnGoConfig">去配置</button>
+    </div>
+  </section>
+
+  <!-- 配置 -->
+  <section id="view-config" class="view" hidden>
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>数据库连接</h2>
+          <p class="muted">支持 MySQL / PostgreSQL / SQL Server，建议使用只读账号</p>
+        </div>
+        <button class="btn primary" id="btnAddConn">+ 新增连接</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>名称</th><th>类型</th><th>地址</th><th>数据库</th><th>用户</th><th>连接数</th><th style="width:280px">操作</th></tr>
+          </thead>
+          <tbody id="connRows"></tbody>
+        </table>
+      </div>
+      <div class="empty small" id="connEmpty" hidden>暂无数据库连接，点击右上角「新增连接」开始。</div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>监控项</h2>
+          <p class="muted">每张表选一个时间列，并设置延迟 / 超时阈值</p>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>名称</th><th>连接</th><th>表 / 时间列</th><th>延迟阈值</th><th>超时阈值</th><th>启用</th><th style="width:180px">操作</th></tr>
+          </thead>
+          <tbody id="monitorRows"></tbody>
+        </table>
+      </div>
+      <div class="empty small" id="monitorEmpty" hidden>暂无监控项。先在「数据库连接」里点「选表监控」。</div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>检测设置与访问</h2>
+          <p class="muted">检测间隔、查询超时、访问地址与访问口令</p>
+        </div>
+      </div>
+      <div class="settings-row">
+        <label>检测间隔（秒）</label>
+        <input type="number" id="intervalInput" min="5" step="5" style="width:110px">
+        <label>单次查询超时（秒）</label>
+        <input type="number" id="queryTimeoutInput" min="5" step="5" style="width:110px">
+      </div>
+      <div class="settings-row" style="margin-top:10px">
+        <label>监听地址</label>
+        <input type="text" id="listenInput" placeholder="127.0.0.1:17080" style="width:220px">
+        <span class="muted">仅本机用 127.0.0.1:17080；局域网访问填 0.0.0.0:17080（保存后立即切换，需在系统防火墙放行该端口）</span>
+      </div>
+      <div class="settings-row" style="margin-top:10px">
+        <label>访问口令</label>
+        <input type="password" id="passwordInput" placeholder="留空表示不修改口令" style="width:220px" autocomplete="new-password">
+        <button class="btn" id="btnClearPassword">清除口令</button>
+        <button class="btn primary" id="btnSaveInterval">保存</button>
+        <span class="muted" id="passwordStatus"></span>
+      </div>
+      <p class="muted" style="margin:8px 0 0">表数据量大或时间列没有索引时，检测可能超过超时时间，可适当调大；给时间列建索引后查询会快很多。设置访问口令后，查看看板无需口令，进入「配置管理」修改配置时才需输入口令。</p>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>告警推送配置</h2>
+          <p class="muted">异常时通过企业微信机器人 / 邮件推送，保存后立即生效，无需重启</p>
+        </div>
+      </div>
+
+      <div class="alert-sub">
+        <div class="alert-sub-title">企业微信机器人</div>
+        <div class="form-grid">
+          <label class="span2">Webhook Key（只填 URL 里 key= 后那段，也可直接粘贴完整 Webhook 地址）
+            <input id="alertWecomKey" type="text" placeholder="例如：693a91f6-xxxx-xxxx-xxxx-xxxxxxxxxxxx" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <div class="checkbox-line"><input type="checkbox" id="alertClearWecom"> 清空已保存的企业微信 Key</div>
+        <div class="settings-row" style="margin-top:8px">
+          <button class="btn" id="btnTestWecom">发送测试</button>
+          <span class="muted" id="alertWecomStatus"></span>
+        </div>
+      </div>
+
+      <div class="alert-sub">
+        <div class="alert-sub-title">邮件（SMTP）</div>
+        <div class="form-grid">
+          <label>SMTP 服务器<input id="alertSmtpHost" type="text" placeholder="smtp.qq.com" autocomplete="off" spellcheck="false"></label>
+          <label>端口<input id="alertSmtpPort" type="number" min="1" max="65535" placeholder="465"></label>
+          <label>账号（发信登录名）<input id="alertSmtpUser" type="text" placeholder="alert@example.com" autocomplete="off" spellcheck="false"></label>
+          <label>口令 / 授权码<input id="alertSmtpPass" type="password" placeholder="" autocomplete="new-password"></label>
+          <label>发件人<input id="alertSmtpFrom" type="text" placeholder="alert@example.com（留空则用账号）" autocomplete="off" spellcheck="false"></label>
+          <label>收件人（逗号分隔）<input id="alertSmtpTo" type="text" placeholder="ops@example.com,ops2@example.com" autocomplete="off" spellcheck="false"></label>
+        </div>
+        <div class="checkbox-line"><input type="checkbox" id="alertClearSmtpPass"> 清空已保存的 SMTP 口令</div>
+        <div class="checkbox-line" style="margin-top:6px"><input type="checkbox" id="alertSmtpInsecure"> 跳过 SMTP TLS 证书校验（内网自签证书时勾选）</div>
+        <div class="settings-row" style="margin-top:8px">
+          <button class="btn" id="btnTestEmail">发送测试</button>
+          <span class="muted" id="alertEmailStatus"></span>
+        </div>
+      </div>
+
+      <div class="alert-sub">
+        <div class="alert-sub-title">触发条件</div>
+        <div class="settings-row">
+          <label class="checkbox-inline"><input type="checkbox" id="alertEnabled"> 启用告警推送</label>
+          <label class="checkbox-inline"><input type="checkbox" id="alertDelay"> 延迟</label>
+          <label class="checkbox-inline"><input type="checkbox" id="alertTimeout"> 超时</label>
+          <label class="checkbox-inline"><input type="checkbox" id="alertNoData"> 无数据</label>
+          <label class="checkbox-inline"><input type="checkbox" id="alertError"> 查询出错</label>
+          <label class="checkbox-inline"><input type="checkbox" id="alertRecovery"> 恢复通知</label>
+        </div>
+        <div class="settings-row" style="margin-top:10px">
+          <label>持续异常重复提醒（分钟，0 表示只提醒一次）</label>
+          <input type="number" id="alertRepeat" min="0" max="10080" step="10" style="width:110px">
+          <button class="btn primary" id="btnSaveAlert">保存告警设置</button>
+          <span class="muted" id="alertSaveStatus"></span>
+        </div>
+        <p class="muted" style="margin:8px 0 0">每轮检测结束后汇总推送：状态变为延迟 / 超时 / 无数据 / 出错时推送一次；持续异常按设定间隔重复提醒；恢复正常时推送恢复通知；同一条告警只汇总成一条消息。测试消息发送到已保存的通道。</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- 连接弹窗 -->
+<div class="modal-mask" id="connModal" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="connModalTitle">新增连接</h3>
+      <button class="icon-btn" data-close="connModal">×</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="connId">
+      <div class="form-grid">
+        <label>连接名称<input id="connName" placeholder="如：生产库（选填）"></label>
+        <label>数据库类型
+          <select id="connType">
+            <option value="mysql">MySQL</option>
+            <option value="postgres">PostgreSQL</option>
+            <option value="sqlserver">SQL Server</option>
+          </select>
+        </label>
+        <label class="span2">主机<input id="connHost" placeholder="如：127.0.0.1 或 192.168.1.10"></label>
+        <label>端口<input id="connPort" type="number" placeholder="3306"></label>
+        <label>数据库名<input id="connDatabase" placeholder="如：production"></label>
+        <label>用户名<input id="connUsername" placeholder="建议只读账号"></label>
+        <label>密码<input id="connPassword" type="password" placeholder=""></label>
+        <label>最大连接数（连接池上限）
+          <input id="connMaxConns" type="number" min="1" max="8" step="1" placeholder="1">
+        </label>
+        <label>空闲连接数
+          <input id="connMaxIdle" type="number" min="0" max="8" step="1" placeholder="1">
+        </label>
+        <label>连接寿命（秒）
+          <input id="connLifeSec" type="number" min="10" step="1" placeholder="300">
+        </label>
+        <label>空闲回收（秒）
+          <input id="connIdleSec" type="number" min="10" step="1" placeholder="120">
+        </label>
+      </div>
+      <div class="modal-tip muted">同一数据库同时最多占用「最大连接数」条连接，默认 1 条；业务库压力敏感时建议保持 1，想加快检测可试 2。</div>
+      <div class="modal-tip muted" id="connTip"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" id="btnTestConn">测试连接</button>
+      <div class="spacer"></div>
+      <button class="btn" data-close="connModal">取消</button>
+      <button class="btn primary" id="btnSaveConn">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 选表弹窗 -->
+<div class="modal-mask" id="tableModal" hidden>
+  <div class="modal wide">
+    <div class="modal-head">
+      <h3 id="tableModalTitle">选择监控表</h3>
+      <button class="icon-btn" data-close="tableModal">×</button>
+    </div>
+    <div class="modal-body picker">
+      <div class="picker-left">
+        <input id="tableSearch" placeholder="搜索表名…" class="search">
+        <div class="list" id="tableList"></div>
+      </div>
+      <div class="picker-right" id="columnPanel">
+        <div class="empty small">左侧选择一张表，查看它的时间列</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 监控项编辑弹窗 -->
+<div class="modal-mask" id="monitorModal" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <h3>编辑监控项</h3>
+      <button class="icon-btn" data-close="monitorModal">×</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="monId">
+      <div class="form-grid">
+        <label class="span2">显示名称<input id="monLabel"></label>
+        <label>延迟阈值（分钟）<input id="monWarn" type="number" min="1"></label>
+        <label>超时阈值（分钟）<input id="monTimeout" type="number" min="1"></label>
+      </div>
+      <label class="checkbox-line"><input type="checkbox" id="monEnabled"> 启用该监控项</label>
+    </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <button class="btn" data-close="monitorModal">取消</button>
+      <button class="btn primary" id="btnSaveMonitor">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 访问口令登录框 -->
+<div class="modal-mask login-mask" id="loginMask" hidden>
+  <div class="modal login-modal">
+    <div class="modal-head">
+      <h3>进入配置管理</h3>
+    </div>
+    <div class="modal-body">
+      <p class="muted" style="margin:0 0 10px">查看看板无需口令；修改配置需要访问口令，请输入口令后继续。</p>
+      <label style="display:flex;flex-direction:column;gap:6px;font-size:12px;color:#556070;font-weight:600">访问口令
+        <input type="password" id="loginPassword" placeholder="请输入访问口令" autocomplete="current-password">
+      </label>
+      <div class="modal-tip err" id="loginTip"></div>
+    </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <button class="btn primary" id="btnLogin">验证</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+<script src="./app.js"></script>
+</body>
+</html>

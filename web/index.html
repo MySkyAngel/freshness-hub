@@ -34,6 +34,7 @@
         <button class="btn primary" id="btnCheck">立即检测</button>
       </div>
     </div>
+    <div class="group-bar" id="groupBar" hidden></div>
     <div class="cards" id="cards"></div>
     <div class="empty" id="dashEmpty" hidden>
       <h3>还没有监控项</h3>
@@ -67,13 +68,20 @@
       <div class="panel-head">
         <div>
           <h2>监控项</h2>
-          <p class="muted">每张表选一个时间列，并设置延迟 / 超时阈值</p>
+          <p class="muted">每张表选一个时间列，并设置延迟 / 超时阈值与所属分组</p>
         </div>
+        <button class="btn" id="btnManageGroups">分组管理</button>
+      </div>
+      <div class="batch-bar">
+        <span class="muted" id="monSelectedCount">已选 0 项</span>
+        <input type="text" id="batchGroupInput" list="groupDatalist" placeholder="选择已有分组或输入新分组（留空取消分组）" autocomplete="off">
+        <button class="btn sm primary" id="btnBatchGroup">应用到所选</button>
+        <span class="muted">也可点每行「编辑」单独设置分组</span>
       </div>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>名称</th><th>连接</th><th>表 / 时间列</th><th>延迟阈值</th><th>超时阈值</th><th>启用</th><th style="width:180px">操作</th></tr>
+            <tr><th style="width:36px"><input type="checkbox" id="monSelectAll" title="全选当前列表"></th><th>名称</th><th>分组</th><th>连接</th><th>表 / 时间列</th><th>延迟阈值</th><th>超时阈值</th><th>启用</th><th style="width:150px">操作</th></tr>
           </thead>
           <tbody id="monitorRows"></tbody>
         </table>
@@ -251,6 +259,9 @@
         <label class="span2">显示名称<input id="monLabel"></label>
         <label>延迟阈值（分钟）<input id="monWarn" type="number" min="1"></label>
         <label>超时阈值（分钟）<input id="monTimeout" type="number" min="1"></label>
+        <label class="span2">所属分组（输入新名称或从已有分组选择，留空为未分组）
+          <input id="monGroup" list="groupDatalist" placeholder="如：1#产线 / 原料车间" autocomplete="off">
+        </label>
       </div>
       <label class="checkbox-line"><input type="checkbox" id="monEnabled"> 启用该监控项</label>
     </div>
@@ -261,6 +272,30 @@
     </div>
   </div>
 </div>
+
+<!-- 分组管理弹窗 -->
+<div class="modal-mask" id="groupModal" hidden>
+  <div class="modal">
+    <div class="modal-head">
+      <h3>分组管理</h3>
+      <button class="icon-btn" data-close="groupModal">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="settings-row" style="margin:0">
+        <input type="text" id="newGroupName" placeholder="输入新分组名称（最长 40 字）" maxlength="40" autocomplete="off" style="flex:1;width:auto;min-width:0">
+        <button class="btn primary" id="btnAddGroup">新建分组</button>
+      </div>
+      <p class="muted" style="margin:8px 0 12px">重命名会同步修改组内所有监控项；删除分组不会删除监控项，只会移回「未分组」。</p>
+      <div id="groupManageList" class="group-manage-list"></div>
+      <div class="muted" id="ungroupedInfo" style="margin-top:10px"></div>
+    </div>
+    <div class="modal-foot">
+      <div class="spacer"></div>
+      <button class="btn" data-close="groupModal">关闭</button>
+    </div>
+  </div>
+</div>
+<datalist id="groupDatalist"></datalist>
 
 <!-- 访问口令登录框 -->
 <div class="modal-mask login-mask" id="loginMask" hidden>

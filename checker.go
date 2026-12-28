@@ -27,6 +27,7 @@ const checkConcurrency = 4
 type MonitorStatus struct {
 	ID             string `json:"id"`
 	Label          string `json:"label"`
+	Group          string `json:"group,omitempty"`
 	ConnectionID   string `json:"connectionId"`
 	ConnectionName string `json:"connectionName"`
 	ConnectionType string `json:"connectionType"`
@@ -199,6 +200,7 @@ func (c *Checker) CheckAll(ctx context.Context) {
 		base := MonitorStatus{
 			ID:             m.ID,
 			Label:          label,
+			Group:          m.Group,
 			ConnectionID:   m.ConnectionID,
 			ConnectionName: conn.Name,
 			ConnectionType: conn.Type,
@@ -303,6 +305,24 @@ func (c *Checker) Snapshot() ([]MonitorStatus, time.Time) {
 	list := make([]MonitorStatus, 0, len(cfg.Monitors))
 	for _, m := range cfg.Monitors {
 		if st, ok := c.results[m.ID]; ok {
+			// 展示属性以最新配置为准：改分组/重命名分组/改标签后无需等下一轮慢查询完成即可生效
+			label := m.Label
+			if label == "" {
+				label = m.Table
+			}
+			st.Label = label
+			st.Group = m.Group
+			st.ConnectionID = m.ConnectionID
+			st.Schema = m.Schema
+			st.Table = m.Table
+			st.Column = m.Column
+			st.WarnMinutes = m.WarnMinutes
+			st.TimeoutMinutes = m.TimeoutMinutes
+			st.Enabled = m.Enabled
+			if !m.Enabled {
+				st.Status = "disabled"
+				st.Error = ""
+			}
 			list = append(list, st)
 			continue
 		}
@@ -311,7 +331,7 @@ func (c *Checker) Snapshot() ([]MonitorStatus, time.Time) {
 			label = m.Table
 		}
 		list = append(list, MonitorStatus{
-			ID: m.ID, Label: label, ConnectionID: m.ConnectionID,
+			ID: m.ID, Label: label, Group: m.Group, ConnectionID: m.ConnectionID,
 			Schema: m.Schema, Table: m.Table, Column: m.Column,
 			WarnMinutes: m.WarnMinutes, TimeoutMinutes: m.TimeoutMinutes,
 			Enabled: m.Enabled, Status: "pending",

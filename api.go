@@ -71,8 +71,15 @@ func (s *Server) Handler() http.Handler {
 	// 监控项
 	mux.HandleFunc("GET /api/monitors", s.handleListMonitors)
 	mux.HandleFunc("POST /api/monitors", s.handleAddMonitor)
+	mux.HandleFunc("POST /api/monitors/batch-group", s.handleBatchMonitorGroup)
 	mux.HandleFunc("PUT /api/monitors/{id}", s.handleUpdateMonitor)
 	mux.HandleFunc("DELETE /api/monitors/{id}", s.handleDeleteMonitor)
+
+	// 自定义分组
+	mux.HandleFunc("GET /api/groups", s.handleListGroups)
+	mux.HandleFunc("POST /api/groups", s.handleAddGroup)
+	mux.HandleFunc("PUT /api/groups/{name}", s.handleRenameGroup)
+	mux.HandleFunc("DELETE /api/groups/{name}", s.handleDeleteGroup)
 
 	// 设置
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
@@ -130,6 +137,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"intervalSec": s.store.Settings().IntervalSec,
 		"lastCheckAt": lastStr,
 		"summary":     summary,
+		"groups":      s.store.Groups(),
 		"monitors":    list,
 	})
 }
@@ -308,14 +316,15 @@ func (s *Server) handleListMonitors(w http.ResponseWriter, r *http.Request) {
 }
 
 type monitorInput struct {
-	ConnectionID   string `json:"connectionId"`
-	Schema         string `json:"schema"`
-	Table          string `json:"table"`
-	Column         string `json:"column"`
-	Label          string `json:"label"`
-	WarnMinutes    int    `json:"warnMinutes"`
-	TimeoutMinutes int    `json:"timeoutMinutes"`
-	Enabled        *bool  `json:"enabled"`
+	ConnectionID   string  `json:"connectionId"`
+	Schema         string  `json:"schema"`
+	Table          string  `json:"table"`
+	Column         string  `json:"column"`
+	Label          string  `json:"label"`
+	Group          *string `json:"group"` // nil 表示不修改，空字符串表示移出分组
+	WarnMinutes    int     `json:"warnMinutes"`
+	TimeoutMinutes int     `json:"timeoutMinutes"`
+	Enabled        *bool   `json:"enabled"`
 }
 
 func (s *Server) handleAddMonitor(w http.ResponseWriter, r *http.Request) {
@@ -328,16 +337,20 @@ func (s *Server) handleAddMonitor(w http.ResponseWriter, r *http.Request) {
 	if in.Enabled != nil {
 		enabled = *in.Enabled
 	}
+	group := ""
+	if in.Group != nil {
+		group = *in.Group
+	}
 	m, err := s.store.AddMonitor(Monitor{
 		ConnectionID: in.ConnectionID, Schema: in.Schema, Table: in.Table, Column: in.Column,
-		Label: in.Label, WarnMinutes: in.WarnMinutes, TimeoutMinutes: in.TimeoutMinutes, Enabled: enabled,
+		Label: in.Label, Group: group, WarnMinutes: in.WarnMinutes, TimeoutMinutes: in.TimeoutMinutes, Enabled: enabled,
 	})
 	if err != nil {
 		writeErr(w, 400, err)
 		return
 	}
 	s.checker.TriggerAsync(context.Background())
-	writeJSON(w, http.StatusOK, map[string]any{"monitor": m})
+	writeJSON(w, http.StatusOK, map[string]any{"monitor": m, "groups": s.store.Groups()})
 }
 
 func (s *Server) handleUpdateMonitor(w http.ResponseWriter, r *http.Request) {
@@ -350,6 +363,9 @@ func (s *Server) handleUpdateMonitor(w http.ResponseWriter, r *http.Request) {
 	m, err := s.store.UpdateMonitor(id, func(m *Monitor) error {
 		if in.Label != "" {
 			m.Label = trimSpace(in.Label)
+		}
+		if in.Group != nil {
+			m.Group = trimSpace(*in.Group)
 		}
 		if in.WarnMinutes > 0 {
 			m.WarnMinutes = in.WarnMinutes
@@ -367,7 +383,7 @@ func (s *Server) handleUpdateMonitor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.checker.TriggerAsync(context.Background())
-	writeJSON(w, http.StatusOK, map[string]any{"monitor": m})
+	writeJSON(w, http.StatusOK, map[string]any{"monitor": m, "groups": s.store.Groups()})
 }
 
 func (s *Server) handleDeleteMonitor(w http.ResponseWriter, r *http.Request) {
@@ -376,7 +392,76 @@ func (s *Server) handleDeleteMonitor(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "groups": s.store.Groups()})
+}
+
+/* ---------- 自定义分组 ---------- */
+
+func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"groups": s.store.Groups()})
+}
+
+func (s *Server) handleAddGroup(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Name string `json:"name"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	groups, err := s.store.AddGroup(in.Name)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "groups": groups})
+}
+
+func (s *Server) handleRenameGroup(w http.ResponseWriter, r *http.Request) {
+	oldName := r.PathValue("name")
+	var in struct {
+		Name string `json:"name"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	groups, err := s.store.RenameGroup(oldName, in.Name)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "groups": groups})
+}
+
+func (s *Server) handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
+	groups, err := s.store.DeleteGroup(r.PathValue("name"))
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "groups": groups})
+}
+
+func (s *Server) handleBatchMonitorGroup(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		IDs   []string `json:"ids"`
+		Group string   `json:"group"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	if len(in.IDs) == 0 {
+		writeErr(w, 400, errors.New("请先选择要设置的监控项"))
+		return
+	}
+	n, groups, err := s.store.BatchSetMonitorGroup(in.IDs, in.Group)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "updated": n, "groups": groups})
 }
 
 // settingsView 返回给前端的设置（不暴露口令哈希）

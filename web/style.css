@@ -109,6 +109,36 @@ main { max-width: 1680px; margin: 0 auto; padding: 22px 28px 48px; }
 .chip.gray .dot { background: var(--gray); }
 .chip.blue .dot { background: #3b82f6; }
 
+/* 分组筛选栏：位于 KPI 行与卡片列表之间 */
+.group-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: -6px 0 18px; padding: 10px 12px;
+  background: rgba(255, 255, 255, .75); border: 1px solid var(--border); border-radius: 12px;
+}
+.group-bar-label { font-size: 13px; font-weight: 600; color: #475569; margin-right: 4px; display: inline-flex; align-items: center; gap: 6px; }
+.group-chip { background: #fff; font-weight: 500; }
+.group-chip .num { font-size: 12px; color: var(--muted); }
+.group-chip.active .num { color: inherit; }
+
+.group-tag {
+  display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 500;
+  background: #eef4ff; color: #2563eb; vertical-align: middle; margin-left: 6px; line-height: 1.6;
+}
+.batch-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-bottom: 12px; padding: 10px 12px; background: #f8fafc;
+  border: 1px solid var(--border); border-radius: 10px;
+}
+.batch-bar input[type="text"] { width: 280px; max-width: 100%; padding: 6px 10px; }
+.batch-bar input[type="checkbox"], table input[type="checkbox"] { width: 15px; height: 15px; cursor: pointer; }
+.group-manage-list { display: flex; flex-direction: column; gap: 8px; max-height: 46vh; overflow-y: auto; }
+.group-manage-row {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 8px; background: #fafbfd;
+}
+.group-manage-row input { flex: 1; min-width: 0; }
+.group-manage-count { font-size: 12px; color: var(--muted); white-space: nowrap; min-width: 52px; }
+
 .muted { color: var(--muted); font-size: 12px; }
 
 .btn {

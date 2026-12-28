@@ -75,7 +75,7 @@ func (c Connection) poolParams() (maxOpen, maxIdle int, life, idle time.Duration
 	return cp.MaxConns, cp.MaxIdle, time.Duration(cp.ConnLifeSec) * time.Second, time.Duration(cp.ConnIdleSec) * time.Second
 }
 
-// Monitor 一个监控项：某张表的某个时间列
+// Monitor 一个监控项：某张表的某个时间列；Group 为自定义分组名（留空表示未分组）
 type Monitor struct {
 	ID             string `json:"id"`
 	ConnectionID   string `json:"connectionId"`
@@ -83,6 +83,7 @@ type Monitor struct {
 	Table          string `json:"table"`
 	Column         string `json:"column"`
 	Label          string `json:"label,omitempty"`
+	Group          string `json:"group,omitempty"`
 	WarnMinutes    int    `json:"warnMinutes"`
 	TimeoutMinutes int    `json:"timeoutMinutes"`
 	Enabled        bool   `json:"enabled"`
@@ -128,22 +129,22 @@ func (a *AlertSettings) Normalize() {
 
 // AlertView 返回给前端的告警配置（密钥/口令只给是否已配置与掩码）
 type AlertView struct {
-	Enabled           bool   `json:"enabled"`
-	WeComConfigured   bool   `json:"wecomConfigured"`
-	WeComMasked       string `json:"wecomMasked"`
-	SMTPHost          string `json:"smtpHost"`
-	SMTPPort          int    `json:"smtpPort"`
-	SMTPUser          string `json:"smtpUser"`
-	SMTPPassSet       bool   `json:"smtpPasswordConfigured"`
-	SMTPFrom          string `json:"smtpFrom"`
-	SMTPTo            string `json:"smtpTo"`
-	SMTPInsecure      bool   `json:"smtpInsecureSkipVerify"`
-	NotifyDelay       bool   `json:"notifyDelay"`
-	NotifyTimeout     bool   `json:"notifyTimeout"`
-	NotifyNoData      bool   `json:"notifyNoData"`
-	NotifyError       bool   `json:"notifyError"`
-	NotifyRecover     bool   `json:"notifyRecovery"`
-	RepeatMinutes     int    `json:"repeatMinutes"`
+	Enabled         bool   `json:"enabled"`
+	WeComConfigured bool   `json:"wecomConfigured"`
+	WeComMasked     string `json:"wecomMasked"`
+	SMTPHost        string `json:"smtpHost"`
+	SMTPPort        int    `json:"smtpPort"`
+	SMTPUser        string `json:"smtpUser"`
+	SMTPPassSet     bool   `json:"smtpPasswordConfigured"`
+	SMTPFrom        string `json:"smtpFrom"`
+	SMTPTo          string `json:"smtpTo"`
+	SMTPInsecure    bool   `json:"smtpInsecureSkipVerify"`
+	NotifyDelay     bool   `json:"notifyDelay"`
+	NotifyTimeout   bool   `json:"notifyTimeout"`
+	NotifyNoData    bool   `json:"notifyNoData"`
+	NotifyError     bool   `json:"notifyError"`
+	NotifyRecover   bool   `json:"notifyRecovery"`
+	RepeatMinutes   int    `json:"repeatMinutes"`
 }
 
 // AlertUpdate 告警配置的增量更新（指针为 nil 表示不修改）
@@ -201,6 +202,7 @@ type Settings struct {
 type Config struct {
 	Connections []Connection `json:"connections"`
 	Monitors    []Monitor    `json:"monitors"`
+	Groups      []string     `json:"groups,omitempty"` // 自定义分组顺序；监控项分组不在列表时自动补入
 	Settings    Settings     `json:"settings"`
 }
 
@@ -264,6 +266,15 @@ func NewStore(dataDir string) (*Store, error) {
 	if s.cfg.Monitors == nil {
 		s.cfg.Monitors = []Monitor{}
 	}
+	if s.cfg.Groups == nil {
+		s.cfg.Groups = []string{}
+	}
+	// 兼容已有配置：把监控项上已经出现的分组并入分组列表
+	for _, m := range s.cfg.Monitors {
+		if g := trimSpace(m.Group); g != "" && !containsStr(s.cfg.Groups, g) {
+			s.cfg.Groups = append(s.cfg.Groups, g)
+		}
+	}
 	return s, nil
 }
 
@@ -293,6 +304,7 @@ func (s *Store) Snapshot() Config {
 	out := Config{
 		Connections: append([]Connection(nil), s.cfg.Connections...),
 		Monitors:    append([]Monitor(nil), s.cfg.Monitors...),
+		Groups:      append([]string(nil), s.groupsLocked()...),
 		Settings:    s.cfg.Settings,
 	}
 	return out
@@ -702,6 +714,16 @@ func (s *Store) AddMonitor(m Monitor) (Monitor, error) {
 	if m.WarnMinutes <= 0 {
 		m.WarnMinutes = 60
 	}
+	m.Group = trimSpace(m.Group)
+	if m.Group != "" {
+		if _, err := validateGroupName(m.Group); err != nil {
+			return Monitor{}, err
+		}
+		s.cfg.Groups = s.groupsLocked()
+		if !containsStr(s.cfg.Groups, m.Group) {
+			s.cfg.Groups = append(s.cfg.Groups, m.Group)
+		}
+	}
 	if m.TimeoutMinutes <= 0 {
 		m.TimeoutMinutes = m.WarnMinutes * 2
 	}
@@ -729,6 +751,173 @@ func (s *Store) AddMonitor(m Monitor) (Monitor, error) {
 	return m, nil
 }
 
+func containsStr(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// groupsLocked 返回去重后的分组顺序（含监控项上出现的分组）
+func (s *Store) groupsLocked() []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, g := range s.cfg.Groups {
+		g = trimSpace(g)
+		if g != "" && !seen[g] {
+			seen[g] = true
+			out = append(out, g)
+		}
+	}
+	for _, m := range s.cfg.Monitors {
+		g := trimSpace(m.Group)
+		if g != "" && !seen[g] {
+			seen[g] = true
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+func validateGroupName(name string) (string, error) {
+	name = trimSpace(name)
+	if name == "" {
+		return "", errors.New("分组名称不能为空")
+	}
+	if len([]rune(name)) > 40 {
+		return "", errors.New("分组名称不能超过 40 个字")
+	}
+	return name, nil
+}
+
+// Groups 返回全部分组名（按创建顺序）
+func (s *Store) Groups() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.groupsLocked()
+}
+
+// AddGroup 新建分组；同名幂等返回成功
+func (s *Store) AddGroup(name string) ([]string, error) {
+	name, err := validateGroupName(name)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.Groups = s.groupsLocked()
+	if !containsStr(s.cfg.Groups, name) {
+		s.cfg.Groups = append(s.cfg.Groups, name)
+	}
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return s.groupsLocked(), nil
+}
+
+// RenameGroup 重命名分组并同步组内监控项；目标名称已存在时报错，避免误合并
+func (s *Store) RenameGroup(oldName, newName string) ([]string, error) {
+	oldName = trimSpace(oldName)
+	newName, err := validateGroupName(newName)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.Groups = s.groupsLocked()
+	idx := -1
+	for i, g := range s.cfg.Groups {
+		if g == oldName {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil, errors.New("分组不存在")
+	}
+	if newName != oldName && containsStr(s.cfg.Groups, newName) {
+		return nil, errors.New("该分组名称已存在，请换一个名称")
+	}
+	s.cfg.Groups[idx] = newName
+	for i := range s.cfg.Monitors {
+		if trimSpace(s.cfg.Monitors[i].Group) == oldName {
+			s.cfg.Monitors[i].Group = newName
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return s.groupsLocked(), nil
+}
+
+// DeleteGroup 删除分组，组内监控项改为「未分组」（监控项本身保留）
+func (s *Store) DeleteGroup(name string) ([]string, error) {
+	name = trimSpace(name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.Groups = s.groupsLocked()
+	found := false
+	out := make([]string, 0, len(s.cfg.Groups))
+	for _, g := range s.cfg.Groups {
+		if g == name {
+			found = true
+			continue
+		}
+		out = append(out, g)
+	}
+	if !found {
+		return nil, errors.New("分组不存在")
+	}
+	s.cfg.Groups = out
+	for i := range s.cfg.Monitors {
+		if trimSpace(s.cfg.Monitors[i].Group) == name {
+			s.cfg.Monitors[i].Group = ""
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return s.groupsLocked(), nil
+}
+
+// BatchSetMonitorGroup 批量设置监控项分组；group 为空表示取消分组，新分组名自动登记
+func (s *Store) BatchSetMonitorGroup(ids []string, group string) (int, []string, error) {
+	group = trimSpace(group)
+	if group != "" {
+		var err error
+		group, err = validateGroupName(group)
+		if err != nil {
+			return 0, nil, err
+		}
+	}
+	idSet := map[string]bool{}
+	for _, id := range ids {
+		idSet[id] = true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.Groups = s.groupsLocked()
+	n := 0
+	for i := range s.cfg.Monitors {
+		if idSet[s.cfg.Monitors[i].ID] {
+			s.cfg.Monitors[i].Group = group
+			n++
+		}
+	}
+	if n == 0 {
+		return 0, nil, errors.New("未找到要设置的监控项")
+	}
+	if group != "" && !containsStr(s.cfg.Groups, group) {
+		s.cfg.Groups = append(s.cfg.Groups, group)
+	}
+	if err := s.saveLocked(); err != nil {
+		return 0, nil, err
+	}
+	return n, s.groupsLocked(), nil
+}
+
 func (s *Store) UpdateMonitor(id string, fn func(*Monitor) error) (Monitor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -737,6 +926,16 @@ func (s *Store) UpdateMonitor(id string, fn func(*Monitor) error) (Monitor, erro
 			m := s.cfg.Monitors[i]
 			if err := fn(&m); err != nil {
 				return Monitor{}, err
+			}
+			m.Group = trimSpace(m.Group)
+			if m.Group != "" {
+				if _, err := validateGroupName(m.Group); err != nil {
+					return Monitor{}, err
+				}
+			}
+			s.cfg.Groups = s.groupsLocked()
+			if m.Group != "" && !containsStr(s.cfg.Groups, m.Group) {
+				s.cfg.Groups = append(s.cfg.Groups, m.Group)
 			}
 			if m.WarnMinutes <= 0 {
 				m.WarnMinutes = 1

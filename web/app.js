@@ -9,11 +9,14 @@
     view: 'dashboard',
     connections: [],
     monitors: [],
+    groups: [],
+    monSelected: new Set(), // 配置页批量分组已勾选的监控项 ID
     settings: { intervalSec: 30, listen: '' },
     status: null,
     serverOffset: 0, // serverTime - clientTime (ms)
     fetchedAt: 0,
     filter: 'all', // 看板状态筛选：all / normal / delay / timeout / nodata / error
+    groupFilter: (() => { try { return sessionStorage.getItem('fh_groupFilter') || 'all'; } catch (e) { return 'all'; } })(), // 分组筛选：all / __ungrouped / 分组名
     picker: { connId: '', connName: '', tables: [], activeKey: '', columns: [] },
     toastTimer: null,
   };
@@ -71,6 +74,9 @@
       hideLogin();
       loadStatus();
       if (state.view === 'config') loadConfig();
+      if (!$('#groupModal').hidden) {
+        loadConfig().then(() => { if (!$('#groupModal').hidden) renderGroupManageList(); });
+      }
       toast('验证通过');
     } catch (e) {
       tip.textContent = e.message || '口令错误';
@@ -155,19 +161,62 @@
 
   const FILTER_LABEL = { normal: '正常', delay: '延迟', timeout: '超时', nodata: '无数据', error: '出错' };
 
+  const UNGROUPED_KEY = '__ungrouped';
+
+  function effectiveGroups(extraGroups) {
+    const out = [];
+    (extraGroups || []).concat(state.groups || []).forEach((g) => {
+      g = String(g || '').trim();
+      if (g && out.indexOf(g) < 0) out.push(g);
+    });
+    return out;
+  }
+
   function renderDashboard() {
     const data = state.status;
     if (!data) return;
     const monitors = data.monitors || [];
-    const sum = data.summary || {};
+    const groups = effectiveGroups(data.groups);
+
+    // 当前分组若已被删除，自动回到全部
+    if (state.groupFilter !== 'all' && state.groupFilter !== UNGROUPED_KEY && groups.indexOf(state.groupFilter) < 0) {
+      state.groupFilter = 'all';
+    }
+    if (state.groupFilter === UNGROUPED_KEY && !monitors.some((m) => !m.group)) {
+      state.groupFilter = 'all';
+    }
+
+    // 分组栏（位于 KPI 行与卡片列表之间）
+    const ungroupedCount = monitors.filter((m) => !m.group).length;
+    const groupBar = $('#groupBar');
+    if (groups.length > 0 || ungroupedCount < monitors.length) {
+      const groupChip = (key, label, count) =>
+        `<button type="button" class="chip group-chip${state.groupFilter === key ? ' active' : ''}" data-group="${esc(key)}">${esc(label)} <span class="num">${count}</span></button>`;
+      let html = `<span class="group-bar-label">分组筛选</span>` + groupChip('all', '全部', monitors.length);
+      html += groups.map((g) => groupChip(g, g, monitors.filter((m) => m.group === g).length)).join('');
+      if (ungroupedCount > 0) html += groupChip(UNGROUPED_KEY, '未分组', ungroupedCount);
+      groupBar.innerHTML = html;
+      groupBar.hidden = false;
+    } else {
+      groupBar.innerHTML = '';
+      groupBar.hidden = true;
+    }
+
+    // 先按分组圈定范围，KPI 计数与状态筛选都在该范围内计算，保证数字与卡片一致
+    const scoped = state.groupFilter === 'all'
+      ? monitors
+      : state.groupFilter === UNGROUPED_KEY
+        ? monitors.filter((m) => !m.group)
+        : monitors.filter((m) => m.group === state.groupFilter);
+    const countStatus = (s) => scoped.filter((m) => (m.status || 'pending') === s).length;
 
     const chips = [
-      ['all', '全部', (sum.normal || 0) + (sum.delay || 0) + (sum.timeout || 0) + (sum.nodata || 0) + (sum.error || 0), 'blue'],
-      ['normal', '正常', sum.normal || 0, 'green'],
-      ['delay', '延迟', sum.delay || 0, 'amber'],
-      ['timeout', '超时', sum.timeout || 0, 'red'],
-      ['nodata', '无数据', sum.nodata || 0, 'gray'],
-      ['error', '出错', sum.error || 0, 'red'],
+      ['all', '全部', countStatus('normal') + countStatus('delay') + countStatus('timeout') + countStatus('nodata') + countStatus('error'), 'blue'],
+      ['normal', '正常', countStatus('normal'), 'green'],
+      ['delay', '延迟', countStatus('delay'), 'amber'],
+      ['timeout', '超时', countStatus('timeout'), 'red'],
+      ['nodata', '无数据', countStatus('nodata'), 'gray'],
+      ['error', '出错', countStatus('error'), 'red'],
     ];
     if (!(state.filter in FILTER_LABEL)) state.filter = 'all';
     $('#summary').innerHTML = chips.map((c) =>
@@ -183,20 +232,22 @@
     const emptyEl = $('#dashEmpty');
     if (!monitors.length) {
       cardsEl.innerHTML = '';
+      groupBar.hidden = true;
       emptyEl.hidden = false;
       return;
     }
     emptyEl.hidden = true;
 
     const shown = state.filter === 'all'
-      ? monitors
-      : monitors.filter((m) => (m.status || 'pending') === state.filter);
+      ? scoped
+      : scoped.filter((m) => (m.status || 'pending') === state.filter);
 
     if (!shown.length) {
+      const scopeText = state.groupFilter === 'all' ? '' : `「${state.groupFilter === UNGROUPED_KEY ? '未分组' : state.groupFilter}」分组内`;
       cardsEl.innerHTML = `
         <div class="filter-empty">
-          <div>当前筛选「${FILTER_LABEL[state.filter] || state.filter}」下没有监控项</div>
-          <button type="button" class="btn sm" data-act="clear-filter">查看全部</button>
+          <div>${esc(scopeText)}当前筛选「${FILTER_LABEL[state.filter] || state.filter}」下没有监控项</div>
+          <button type="button" class="btn sm" data-act="clear-filter">显示全部状态</button>
         </div>`;
       return;
     }
@@ -239,6 +290,7 @@
         <div class="card-head">
           <div>
             <div class="card-title">${esc(m.label || m.table)}</div>
+            ${m.group ? `<div class="card-sub"><span class="group-tag" style="margin-left:0">${esc(m.group)}</span></div>` : ''}
             <div class="card-sub">${esc(subParts.join(' · '))}</div>
           </div>
           <span class="pill ${esc(st)}">${STATUS_TEXT[st] || st}</span>
@@ -256,6 +308,16 @@
       </div>`;
     }).join('');
   }
+
+  // 分组标签点击筛选：切换分组时回到全部状态，状态筛选与分组筛选可叠加
+  $('#groupBar').addEventListener('click', (e) => {
+    const chip = e.target.closest('.chip[data-group]');
+    if (!chip) return;
+    state.groupFilter = chip.dataset.group;
+    state.filter = 'all';
+    try { sessionStorage.setItem('fh_groupFilter', state.groupFilter); } catch (err) { /* 忽略存储异常 */ }
+    renderDashboard();
+  });
 
   // KPI 标签点击筛选：点某个状态只看该类监控项，再点一次回到「全部」
   $('#summary').addEventListener('click', (e) => {
@@ -309,17 +371,23 @@
   /* ---------- 配置页 ---------- */
   async function loadConfig() {
     try {
-      const [conns, mons, settings] = await Promise.all([
+      const [conns, mons, settings, grps] = await Promise.all([
         api('/api/connections'),
         api('/api/monitors'),
         api('/api/settings'),
+        api('/api/groups'),
       ]);
       state.connections = conns.connections || [];
       state.monitors = mons.monitors || [];
+      state.groups = grps.groups || [];
       state.settings = settings || state.settings;
+      const validIds = new Set(state.monitors.map((m) => m.id));
+      Array.from(state.monSelected).forEach((id) => { if (!validIds.has(id)) state.monSelected.delete(id); });
       renderConnections();
       renderMonitors();
       renderSettings();
+      renderGroupDatalist();
+      if (!$('#groupModal').hidden) renderGroupManageList();
     } catch (e) {
       if (String(e.message || '').indexOf('口令') >= 0) return; // 未登录时由登录框接管，不弹错误提示
       toast('加载配置失败：' + e.message, true);
@@ -351,12 +419,36 @@
       </tr>`).join('');
   }
 
+  function allGroupsForOptions() {
+    const out = effectiveGroups([]);
+    state.monitors.forEach((m) => {
+      if (m.group && out.indexOf(m.group) < 0) out.push(m.group);
+    });
+    return out;
+  }
+
+  function renderGroupDatalist() {
+    $('#groupDatalist').innerHTML = allGroupsForOptions()
+      .map((g) => `<option value="${esc(g)}"></option>`).join('');
+  }
+
+  function updateMonSelectedUI() {
+    const total = state.monitors.length;
+    const sel = state.monSelected.size;
+    $('#monSelectedCount').textContent = `已选 ${sel} 项`;
+    const allCb = $('#monSelectAll');
+    allCb.checked = total > 0 && sel === total;
+    allCb.indeterminate = sel > 0 && sel < total;
+  }
+
   function renderMonitors() {
     const tb = $('#monitorRows');
     $('#monitorEmpty').hidden = state.monitors.length > 0;
     tb.innerHTML = state.monitors.map((m) => `
       <tr>
+        <td><input type="checkbox" class="mon-select" data-id="${esc(m.id)}" ${state.monSelected.has(m.id) ? 'checked' : ''}></td>
         <td><b>${esc(m.label || m.table)}</b></td>
+        <td>${m.group ? `<span class="group-tag" style="margin:0">${esc(m.group)}</span>` : '<span class="muted">未分组</span>'}</td>
         <td>${esc(connName(m.connectionId))}</td>
         <td class="mono">${esc((m.schema ? m.schema + '.' : '') + m.table)}.${esc(m.column)}</td>
         <td>${m.warnMinutes} 分钟</td>
@@ -367,6 +459,28 @@
           <button class="btn sm danger" data-act="del-mon" data-id="${esc(m.id)}">删除</button>
         </td>
       </tr>`).join('');
+    updateMonSelectedUI();
+    renderGroupDatalist();
+  }
+
+  function renderGroupManageList() {
+    const groups = allGroupsForOptions();
+    const listEl = $('#groupManageList');
+    if (!groups.length) {
+      listEl.innerHTML = '<div class="empty small" style="padding:18px 0">还没有自定义分组，可在上方输入名称新建。</div>';
+    } else {
+      listEl.innerHTML = groups.map((g) => {
+        const count = state.monitors.filter((m) => m.group === g).length;
+        return `<div class="group-manage-row" data-group="${esc(g)}">
+          <input type="text" value="${esc(g)}" maxlength="40" aria-label="分组名称">
+          <span class="group-manage-count">${count} 项</span>
+          <button class="btn sm" data-gact="rename" data-name="${esc(g)}">重命名</button>
+          <button class="btn sm danger" data-gact="delete" data-name="${esc(g)}">删除</button>
+        </div>`;
+      }).join('');
+    }
+    const ungrouped = state.monitors.filter((m) => !m.group).length;
+    $('#ungroupedInfo').textContent = `另有 ${ungrouped} 个监控项当前为「未分组」。`;
   }
 
   function renderSettings() {
@@ -456,6 +570,8 @@
     if (act === 'edit-mon' && mon) {
       $('#monId').value = mon.id;
       $('#monLabel').value = mon.label || mon.table;
+      $('#monGroup').value = mon.group || '';
+      renderGroupDatalist();
       $('#monWarn').value = mon.warnMinutes;
       $('#monTimeout').value = mon.timeoutMinutes;
       $('#monEnabled').checked = !!mon.enabled;
@@ -474,6 +590,13 @@
   });
 
   $('#monitorRows').addEventListener('change', async (e) => {
+    const selCb = e.target.closest('input.mon-select');
+    if (selCb) {
+      if (selCb.checked) state.monSelected.add(selCb.dataset.id);
+      else state.monSelected.delete(selCb.dataset.id);
+      updateMonSelectedUI();
+      return;
+    }
     const cb = e.target.closest('input[data-act="toggle-mon"]');
     if (!cb) return;
     try {
@@ -490,10 +613,102 @@
     }
   });
 
+  $('#monSelectAll').addEventListener('change', (e) => {
+    state.monSelected.clear();
+    if (e.target.checked) state.monitors.forEach((m) => state.monSelected.add(m.id));
+    renderMonitors();
+  });
+
+  $('#btnBatchGroup').addEventListener('click', async () => {
+    const ids = Array.from(state.monSelected);
+    if (!ids.length) { toast('请先勾选要设置的监控项', true); return; }
+    const group = $('#batchGroupInput').value.trim();
+    const btn = $('#btnBatchGroup');
+    btn.disabled = true;
+    try {
+      const r = await api('/api/monitors/batch-group', {
+        method: 'POST',
+        body: JSON.stringify({ ids: ids, group: group }),
+      });
+      state.monSelected.clear();
+      $('#batchGroupInput').value = '';
+      toast(group ? `已为 ${r.updated} 项设置分组「${group}」` : `已将 ${r.updated} 项移回未分组`);
+      await loadConfig();
+      loadStatus();
+    } catch (err) {
+      toast('批量设置失败：' + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('#btnManageGroups').addEventListener('click', async () => {
+    renderGroupManageList();
+    $('#groupModal').hidden = false;
+    await loadConfig();
+    if (!$('#groupModal').hidden) renderGroupManageList();
+  });
+
+  async function addGroupFromInput() {
+    const input = $('#newGroupName');
+    const name = input.value.trim();
+    if (!name) { toast('请输入分组名称', true); return; }
+    try {
+      await api('/api/groups', { method: 'POST', body: JSON.stringify({ name: name }) });
+      input.value = '';
+      await loadConfig();
+      renderGroupManageList();
+      loadStatus();
+      toast('已添加分组「' + name + '」');
+    } catch (err) {
+      toast('新建分组失败：' + err.message, true);
+    }
+  }
+  $('#btnAddGroup').addEventListener('click', addGroupFromInput);
+  $('#newGroupName').addEventListener('keydown', (e) => { if (e.key === 'Enter') addGroupFromInput(); });
+
+  $('#groupManageList').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-gact]');
+    if (!btn) return;
+    const oldName = btn.dataset.name;
+    const row = btn.closest('.group-manage-row');
+    const act = btn.dataset.gact;
+    if (act === 'rename') {
+      const newName = $('input', row).value.trim();
+      if (!newName) { toast('分组名称不能为空', true); return; }
+      if (newName === oldName) { toast('名称未变化'); return; }
+      try {
+        await api('/api/groups/' + encodeURIComponent(oldName), { method: 'PUT', body: JSON.stringify({ name: newName }) });
+        toast('已重命名为「' + newName + '」');
+      } catch (err) {
+        toast('重命名失败：' + err.message, true);
+        return;
+      }
+    } else if (act === 'delete') {
+      const count = state.monitors.filter((m) => m.group === oldName).length;
+      if (!confirm(`确定删除分组「${oldName}」？组内 ${count} 个监控项会移到「未分组」，监控项本身保留。`)) return;
+      try {
+        await api('/api/groups/' + encodeURIComponent(oldName), { method: 'DELETE' });
+        if (state.groupFilter === oldName) {
+          state.groupFilter = 'all';
+          try { sessionStorage.setItem('fh_groupFilter', 'all'); } catch (err) { /* ignore */ }
+        }
+        toast('已删除分组「' + oldName + '」');
+      } catch (err) {
+        toast('删除失败：' + err.message, true);
+        return;
+      }
+    }
+    await loadConfig();
+    loadStatus();
+    renderGroupManageList();
+  });
+
   $('#btnSaveMonitor').addEventListener('click', async () => {
     const id = $('#monId').value;
     const body = {
       label: $('#monLabel').value.trim(),
+      group: $('#monGroup').value.trim(),
       warnMinutes: Number($('#monWarn').value),
       timeoutMinutes: Number($('#monTimeout').value),
       enabled: $('#monEnabled').checked,
@@ -789,6 +1004,7 @@
       </div>
       <div class="picker-form">
         <label class="span2">显示名称<input id="pickLabel" value="${esc(table)}"></label>
+        <label class="span2">所属分组（选填，可输入新分组）<input id="pickGroup" list="groupDatalist" placeholder="留空为未分组" autocomplete="off"></label>
         <label>延迟阈值（分钟）<input id="pickWarn" type="number" min="1" value="60"></label>
         <label>超时阈值（分钟）<input id="pickTimeout" type="number" min="1" value="120"></label>
       </div>
@@ -815,6 +1031,7 @@
             table: table,
             column: sel.value,
             label: $('#pickLabel').value.trim(),
+            group: $('#pickGroup').value.trim(),
             warnMinutes: warn,
             timeoutMinutes: timeout,
           }),

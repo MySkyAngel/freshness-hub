@@ -18,6 +18,9 @@
     filter: 'all', // 看板状态筛选：all / normal / delay / timeout / nodata / error
     refreshing: new Set(), // 正在单独刷新的监控项 ID
     pendingAction: null, // 登录验证通过后自动继续的待执行操作
+    statusPromise: null, // 在途的 /api/status 请求（并发合并，避免重复拉取）
+    statusSilent: false, // 当前在途拉取是否为后台静默轮询
+    connDegraded: false, // 最近一次后台状态同步是否失败（仅状态栏提示，不弹红框）
     groupFilter: (() => { try { return sessionStorage.getItem('fh_groupFilter') || 'all'; } catch (e) { return 'all'; } })(), // 分组筛选：all / __ungrouped / 分组名
     picker: { connId: '', connName: '', tables: [], activeKey: '', columns: [] },
     toastTimer: null,
@@ -37,9 +40,31 @@
   }
 
   async function api(path, opts) {
-    const res = await fetch(path, Object.assign({
+    const o = Object.assign({
       headers: { 'Content-Type': 'application/json' },
-    }, opts || {}));
+      cache: 'no-store',
+    }, opts || {});
+    let timer = null;
+    if (o.timeoutMs && !o.signal) {
+      const ctrl = new AbortController();
+      o.signal = ctrl.signal;
+      timer = setTimeout(() => ctrl.abort(), o.timeoutMs);
+    }
+    delete o.timeoutMs;
+    let res;
+    try {
+      res = await fetch(path, o);
+    } catch (e) {
+      if (timer) clearTimeout(timer);
+      const isAbort = e && e.name === 'AbortError';
+      const err = new Error(isAbort
+        ? '等待数据库查询结果超时（可稍后再试，或调大单次查询超时时间）'
+        : '网络连接失败（服务未响应或连接被中断）');
+      err.network = !isAbort;
+      err.timeout = isAbort;
+      throw err;
+    }
+    if (timer) clearTimeout(timer);
     let data = null;
     try { data = await res.json(); } catch (e) { data = null; }
     if (res.status === 401 && path !== '/api/login') {
@@ -152,18 +177,48 @@
   $('#btnGoConfig').addEventListener('click', () => switchView('config'));
 
   /* ---------- 看板 ---------- */
-  async function loadStatus() {
-    try {
-      const data = await api('/api/status');
-      const serverMs = new Date(data.serverTime).getTime();
-      state.serverOffset = serverMs - Date.now();
-      state.fetchedAt = Date.now();
-      state.status = data;
-      renderDashboard();
-    } catch (e) {
-      if (String(e.message || '').indexOf('口令') >= 0) return; // 未登录时不弹错误提示
-      toast('获取状态失败：' + e.message, true);
+  // silent=true 用于 10 秒自动轮询：短暂断网不弹红框，只在右上状态栏提示并重试；
+  // 并发调用复用同一个在途请求，避免重复 GET /api/status 互相覆盖。
+  function loadStatus(silent) {
+    const isSilent = silent === true;
+    if (state.statusPromise) {
+      if (!isSilent) state.statusSilent = false;
+      return state.statusPromise;
     }
+    state.statusSilent = isSilent;
+    state.statusPromise = (async () => {
+      try {
+        let data;
+        try {
+          data = await api('/api/status');
+        } catch (e) {
+          // 网络层瞬时失败自动重试一次再下结论
+          if (!e.network) throw e;
+          await new Promise((r) => setTimeout(r, 1200));
+          data = await api('/api/status');
+        }
+        const serverMs = new Date(data.serverTime).getTime();
+        state.serverOffset = serverMs - Date.now();
+        state.fetchedAt = Date.now();
+        state.status = data;
+        state.connDegraded = false;
+        renderDashboard();
+        return true;
+      } catch (e) {
+        if (e.status === 401 || String(e.message || '').indexOf('口令') >= 0) return false; // 未登录由口令框接管
+        if (state.statusSilent || state.status) {
+          // 已有缓存卡片或后台轮询失败：卡片继续按缓存走秒，仅状态栏提示，下次轮询自动恢复
+          state.connDegraded = true;
+          renderDashboard();
+        } else {
+          toast('获取状态失败：' + e.message, true);
+        }
+        return false;
+      } finally {
+        state.statusPromise = null;
+      }
+    })();
+    return state.statusPromise;
   }
 
   const FILTER_LABEL = { normal: '正常', delay: '延迟', timeout: '超时', nodata: '无数据', error: '出错' };
@@ -231,9 +286,10 @@
       `<span class="dot"></span>${c[1]} <span class="num">${c[2]}</span></button>`
     ).join('');
 
-    $('#lastCheck').textContent = data.lastCheckAt
+    $('#lastCheck').textContent = (data.lastCheckAt
       ? `上次检测 ${data.lastCheckAt} · 每 ${data.intervalSec} 秒自动检测`
-      : `每 ${data.intervalSec} 秒自动检测`;
+      : `每 ${data.intervalSec} 秒自动检测`) + (state.connDegraded ? ' · 状态同步异常，稍后自动重试' : '');
+    $('#lastCheck').classList.toggle('conn-warn', !!state.connDegraded);
 
     const cardsEl = $('#cards');
     const emptyEl = $('#dashEmpty');
@@ -346,9 +402,8 @@
     if (!id || state.refreshing.has(id)) return; // 防连点：在途期间直接忽略重复触发
     state.refreshing.add(id);
     renderDashboard();
-    let needReload = false;
     try {
-      const r = await api('/api/monitors/' + encodeURIComponent(id) + '/check', { method: 'POST' });
+      const r = await api('/api/monitors/' + encodeURIComponent(id) + '/check', { method: 'POST', timeoutMs: 310000 });
       if (state.status && r.monitor) {
         const mons = state.status.monitors || (state.status.monitors = []);
         const idx = mons.findIndex((m) => m.id === id);
@@ -361,11 +416,18 @@
       } else {
         toast('「' + name + '」已单独刷新');
       }
-      needReload = true;
+      // 直接用响应里的最新结果更新卡片即可，不再额外发起一次 /api/status，
+      // 避免那次多余请求网络抖动时弹出「获取状态失败」误报（KPI 计数本就在前端计算）。
     } catch (e) {
       if (e.status === 401 || String(e.message || '').indexOf('口令') >= 0) {
         // 口令框已弹出：验证通过后自动继续这次单独刷新，无需再点一次
         state.pendingAction = () => { runSingleRefresh(id); };
+      } else if (e.timeout) {
+        toast('刷新超时：该表查询未在限定时间内返回，可稍后再试', true);
+      } else if (e.network) {
+        toast('刷新未完成：与服务的连接中断（服务可能在重启或网络不稳定），请稍后再点一次', true);
+      } else if (e.status === 404) {
+        toast('刷新失败：监控项已不存在，或服务端还是旧版本程序（请替换新版 exe 并重启）', true);
       } else {
         toast('刷新失败：' + e.message, true);
       }
@@ -373,7 +435,6 @@
       state.refreshing.delete(id);
       renderDashboard();
     }
-    if (needReload) loadStatus(); // 重新同步服务端汇总数据（loadStatus 内部已处理异常）
   }
 
   $('#cards').addEventListener('click', (e) => {
@@ -1093,7 +1154,7 @@
         toast('已添加监控项');
         loadConfig();
         loadStatus();
-        setTimeout(loadStatus, 1500);
+        setTimeout(() => loadStatus(), 1500);
       } catch (err) {
         btn.disabled = false;
         btn.textContent = '添加监控';
@@ -1122,7 +1183,7 @@
   // 看板查看无需口令：直接加载状态；只有进入配置页（接口返回 401）时才弹登录框
   loadStatus();
   setInterval(tick, 1000);
-  setInterval(() => { if (state.view === 'dashboard') loadStatus(); }, 10000);
+  setInterval(() => { if (state.view === 'dashboard') loadStatus(true); }, 10000);
   tick();
   const initView = new URLSearchParams(location.search).get('view');
   if (initView === 'config') switchView('config');

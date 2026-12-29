@@ -140,6 +140,7 @@ main { max-width: 1680px; margin: 0 auto; padding: 22px 28px 48px; }
 .group-manage-count { font-size: 12px; color: var(--muted); white-space: nowrap; min-width: 52px; }
 
 .muted { color: var(--muted); font-size: 12px; }
+#lastCheck.conn-warn { color: var(--amber); font-weight: 600; }
 
 .btn {
   border: 1px solid var(--border); background: #fff; color: var(--text);

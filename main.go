@@ -18,7 +18,7 @@ import (
 
 const serviceName = "FreshnessHub"
 
-var version = "1.2.0"
+var version = "1.3.0"
 
 func defaultDataDir() string {
 	exe, err := os.Executable()

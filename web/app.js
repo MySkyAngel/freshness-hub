@@ -16,6 +16,8 @@
     serverOffset: 0, // serverTime - clientTime (ms)
     fetchedAt: 0,
     filter: 'all', // 看板状态筛选：all / normal / delay / timeout / nodata / error
+    refreshing: new Set(), // 正在单独刷新的监控项 ID
+    pendingAction: null, // 登录验证通过后自动继续的待执行操作
     groupFilter: (() => { try { return sessionStorage.getItem('fh_groupFilter') || 'all'; } catch (e) { return 'all'; } })(), // 分组筛选：all / __ungrouped / 分组名
     picker: { connId: '', connName: '', tables: [], activeKey: '', columns: [] },
     toastTimer: null,
@@ -44,7 +46,9 @@
       showLogin();
     }
     if (!res.ok) {
-      throw new Error((data && data.error) || ('请求失败 (' + res.status + ')'));
+      const err = new Error((data && data.error) || ('请求失败 (' + res.status + ')'));
+      err.status = res.status;
+      throw err;
     }
     return data;
   }
@@ -77,7 +81,10 @@
       if (!$('#groupModal').hidden) {
         loadConfig().then(() => { if (!$('#groupModal').hidden) renderGroupManageList(); });
       }
+      const pending = state.pendingAction;
+      state.pendingAction = null;
       toast('验证通过');
+      if (typeof pending === 'function') pending();
     } catch (e) {
       tip.textContent = e.message || '口令错误';
     }
@@ -286,14 +293,21 @@
         ? `<div class="err-text">${esc(m.error)}</div>` : '';
 
       return `
-      <div class="card status-${esc(st)}">
+      <div class="card status-${esc(st)}" data-id="${esc(m.id)}">
         <div class="card-head">
           <div>
             <div class="card-title">${esc(m.label || m.table)}</div>
             ${m.group ? `<div class="card-sub"><span class="group-tag" style="margin-left:0">${esc(m.group)}</span></div>` : ''}
             <div class="card-sub">${esc(subParts.join(' · '))}</div>
           </div>
-          <span class="pill ${esc(st)}">${STATUS_TEXT[st] || st}</span>
+          <div class="card-side">
+            <button type="button" class="card-refresh${state.refreshing.has(m.id) ? ' spinning' : ''}" data-refresh="${esc(m.id)}"
+              title="${disabled ? '已停用，启用后可刷新' : '单独刷新这一项'}" aria-label="单独刷新 ${esc(m.label || m.table)}"
+              ${state.refreshing.has(m.id) || disabled ? 'disabled' : ''} ${state.refreshing.has(m.id) ? 'aria-busy="true"' : ''}>
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            </button>
+            <span class="pill ${esc(st)}">${STATUS_TEXT[st] || st}</span>
+          </div>
         </div>
         <div class="age-block">
           <div class="age-label">距离最新数据已过</div>
@@ -328,7 +342,46 @@
     renderDashboard();
   });
 
+  async function runSingleRefresh(id) {
+    if (!id || state.refreshing.has(id)) return; // 防连点：在途期间直接忽略重复触发
+    state.refreshing.add(id);
+    renderDashboard();
+    let needReload = false;
+    try {
+      const r = await api('/api/monitors/' + encodeURIComponent(id) + '/check', { method: 'POST' });
+      if (state.status && r.monitor) {
+        const mons = state.status.monitors || (state.status.monitors = []);
+        const idx = mons.findIndex((m) => m.id === id);
+        if (idx >= 0) mons[idx] = r.monitor;
+        else mons.push(r.monitor);
+      }
+      const name = (r.monitor && (r.monitor.label || r.monitor.table)) || id;
+      if (r.monitor && r.monitor.status === 'error') {
+        toast('已刷新「' + name + '」，查询仍报错（原因见卡片）', true);
+      } else {
+        toast('「' + name + '」已单独刷新');
+      }
+      needReload = true;
+    } catch (e) {
+      if (e.status === 401 || String(e.message || '').indexOf('口令') >= 0) {
+        // 口令框已弹出：验证通过后自动继续这次单独刷新，无需再点一次
+        state.pendingAction = () => { runSingleRefresh(id); };
+      } else {
+        toast('刷新失败：' + e.message, true);
+      }
+    } finally {
+      state.refreshing.delete(id);
+      renderDashboard();
+    }
+    if (needReload) loadStatus(); // 重新同步服务端汇总数据（loadStatus 内部已处理异常）
+  }
+
   $('#cards').addEventListener('click', (e) => {
+    const refBtn = e.target.closest('button[data-refresh]');
+    if (refBtn) {
+      runSingleRefresh(refBtn.dataset.refresh);
+      return;
+    }
     if (e.target.closest('[data-act="clear-filter"]')) {
       state.filter = 'all';
       renderDashboard();

@@ -72,6 +72,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/monitors", s.handleListMonitors)
 	mux.HandleFunc("POST /api/monitors", s.handleAddMonitor)
 	mux.HandleFunc("POST /api/monitors/batch-group", s.handleBatchMonitorGroup)
+	mux.HandleFunc("POST /api/monitors/{id}/check", s.handleCheckMonitor)
 	mux.HandleFunc("PUT /api/monitors/{id}", s.handleUpdateMonitor)
 	mux.HandleFunc("DELETE /api/monitors/{id}", s.handleDeleteMonitor)
 
@@ -151,6 +152,25 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 		"serverTime":  time.Now().Format(time.RFC3339Nano),
 		"lastCheckAt": last.Format("2006-01-02 15:04:05"),
 		"monitors":    list,
+	})
+}
+
+// handleCheckMonitor 卡片上的「单独刷新」：同步查完这一项立即返回最新卡片状态
+func (s *Server) handleCheckMonitor(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	st, err := s.checker.CheckOne(ctx, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, ErrMonitorNotFound) {
+			writeErr(w, http.StatusNotFound, err)
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"monitor":    st,
+		"serverTime": time.Now().Format(time.RFC3339Nano),
 	})
 }
 

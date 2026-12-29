@@ -67,10 +67,28 @@ type Checker struct {
 	lastCheckAt time.Time
 
 	alerter *Alerter
+
+	// 查询函数接缝：默认 checkMonitorDB，单测可替换以精确统计调用次数与并发时序
+	queryDB func(ctx context.Context, db *sql.DB, dbType, schema, table, column string, timeoutSec int, freshWithinSec int64) (CheckResult, error)
+
+	// 同一监控项的并发单独刷新合并为一次查询，其余等待者复用结果
+	singleMu      sync.Mutex
+	singleRunning map[string]*singleCall
 }
 
+type singleCall struct {
+	done chan struct{}
+	st   MonitorStatus
+	err  error
+}
+
+var ErrMonitorNotFound = errors.New("监控项不存在或已删除")
+
 func NewChecker(store *Store) *Checker {
-	return &Checker{store: store, pool: map[string]*poolEntry{}, results: map[string]MonitorStatus{}, alerter: NewAlerter(store)}
+	return &Checker{
+		store: store, pool: map[string]*poolEntry{}, results: map[string]MonitorStatus{},
+		alerter: NewAlerter(store), queryDB: checkMonitorDB, singleRunning: map[string]*singleCall{},
+	}
 }
 
 func (c *Checker) Start(ctx context.Context) {
@@ -146,6 +164,34 @@ func isConnErr(err error) bool {
 	return false
 }
 
+func baseMonitorStatus(m Monitor, conn Connection) MonitorStatus {
+	label := m.Label
+	if label == "" {
+		label = m.Table
+	}
+	return MonitorStatus{
+		ID:             m.ID,
+		Label:          label,
+		Group:          m.Group,
+		ConnectionID:   m.ConnectionID,
+		ConnectionName: conn.Name,
+		ConnectionType: conn.Type,
+		Schema:         m.Schema,
+		Table:          m.Table,
+		Column:         m.Column,
+		WarnMinutes:    m.WarnMinutes,
+		TimeoutMinutes: m.TimeoutMinutes,
+		Enabled:        m.Enabled,
+	}
+}
+
+func (c *Checker) saveResult(st MonitorStatus) {
+	c.mu.Lock()
+	c.results[st.ID] = st
+	c.lastCheckAt = time.Now()
+	c.mu.Unlock()
+}
+
 // CheckAll 并发检查全部启用的监控项；多次触发会排队串行执行
 func (c *Checker) CheckAll(ctx context.Context) {
 	c.checkMu.Lock()
@@ -193,24 +239,7 @@ func (c *Checker) CheckAll(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		label := m.Label
-		if label == "" {
-			label = m.Table
-		}
-		base := MonitorStatus{
-			ID:             m.ID,
-			Label:          label,
-			Group:          m.Group,
-			ConnectionID:   m.ConnectionID,
-			ConnectionName: conn.Name,
-			ConnectionType: conn.Type,
-			Schema:         m.Schema,
-			Table:          m.Table,
-			Column:         m.Column,
-			WarnMinutes:    m.WarnMinutes,
-			TimeoutMinutes: m.TimeoutMinutes,
-			Enabled:        m.Enabled,
-		}
+		base := baseMonitorStatus(m, conn)
 		if !m.Enabled {
 			base.Status = "disabled"
 			base.CheckedAt = now.Format("2006-01-02 15:04:05")
@@ -225,63 +254,7 @@ func (c *Checker) CheckAll(ctx context.Context) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-
-			st := base
-			e, err := c.getPool(cs)
-			if err != nil {
-				st.Status = StatusError
-				st.Error = err.Error()
-			} else {
-				// 同一数据库同时最多执行 max 个查询（默认 1 个），其余监控项排队等待
-				warnSec := int64(m.WarnMinutes) * 60
-				e.sem <- struct{}{}
-				res, err := checkMonitorDB(ctx, e.db, cs.Type, m.Schema, m.Table, m.Column, timeoutSec, warnSec)
-				if err != nil && isConnErr(err) {
-					if e.max == 1 {
-						// 单连接：连接失效时原地重连再重试一次
-						if newDB, e2 := openConn(cs); e2 == nil {
-							_ = e.db.Close()
-							e.db = newDB
-							res, err = checkMonitorDB(ctx, e.db, cs.Type, m.Schema, m.Table, m.Column, timeoutSec, warnSec)
-						}
-					} else {
-						// 多连接：坏连接由 database/sql 自动丢弃重开，直接重试一次
-						res, err = checkMonitorDB(ctx, e.db, cs.Type, m.Schema, m.Table, m.Column, timeoutSec, warnSec)
-					}
-				}
-				<-e.sem
-				if err != nil {
-					log.Printf("[check] %s/%s 失败: %v", m.Schema, m.Table, err)
-				}
-				if err != nil {
-					st.Status = StatusError
-					st.Error = err.Error()
-				} else if !res.HasLatest || !res.HasAge {
-					st.Status = StatusNoData
-				} else {
-					age := res.AgeSeconds
-					st.Latest = res.Latest
-					st.HasLatest = true
-					st.FastPath = res.FastPath
-					st.AgeSeconds = &age
-					timeoutMinSec := int64(m.TimeoutMinutes) * 60
-					switch {
-					case age <= warnSec:
-						st.Status = StatusNormal
-					case age <= timeoutMinSec:
-						st.Status = StatusDelay
-					default:
-						st.Status = StatusTimeout
-					}
-				}
-			}
-			// 检测时间取该项实际完成查询的时刻（不是整轮开始时刻）
-			st.CheckedAt = time.Now().Format("2006-01-02 15:04:05")
-			// 每查完一项立即写入，页面无需等整轮结束就能看到最新结果
-			c.mu.Lock()
-			c.results[m.ID] = st
-			c.lastCheckAt = time.Now()
-			c.mu.Unlock()
+			st := c.executeOne(ctx, m, base, cs, timeoutSec)
 			roundMu.Lock()
 			round = append(round, st)
 			roundMu.Unlock()
@@ -295,6 +268,151 @@ func (c *Checker) CheckAll(ctx context.Context) {
 
 	// 整轮结束后统一评估状态变化并推送告警（聚合为一条消息）
 	c.alerter.Process(round)
+}
+
+// executeOne 查询单个监控项并立即写入结果缓存；复用该连接的池与信号量，不额外突破 maxConns 上限
+func (c *Checker) executeOne(ctx context.Context, m Monitor, base MonitorStatus, cs ConnWithSecret, timeoutSec int) MonitorStatus {
+	st := base
+	qdb := c.queryDB
+	if qdb == nil {
+		qdb = checkMonitorDB
+	}
+	e, err := c.getPool(cs)
+	if err != nil {
+		st.Status = StatusError
+		st.Error = err.Error()
+	} else {
+		// 同一数据库同时最多执行 max 个查询（默认 1 个），其余监控项排队等待
+		warnSec := int64(m.WarnMinutes) * 60
+		e.sem <- struct{}{}
+		res, qerr := qdb(ctx, e.db, cs.Type, m.Schema, m.Table, m.Column, timeoutSec, warnSec)
+		err = qerr
+		if err != nil && isConnErr(err) {
+			if e.max == 1 {
+				// 单连接：连接失效时原地重连再重试一次
+				if newDB, e2 := openConn(cs); e2 == nil {
+					_ = e.db.Close()
+					e.db = newDB
+					res, err = qdb(ctx, e.db, cs.Type, m.Schema, m.Table, m.Column, timeoutSec, warnSec)
+				}
+			} else {
+				// 多连接：坏连接由 database/sql 自动丢弃重开，直接重试一次
+				res, err = qdb(ctx, e.db, cs.Type, m.Schema, m.Table, m.Column, timeoutSec, warnSec)
+			}
+		}
+		<-e.sem
+		if err != nil {
+			log.Printf("[check] %s/%s 失败: %v", m.Schema, m.Table, err)
+			st.Status = StatusError
+			st.Error = err.Error()
+		} else if !res.HasLatest || !res.HasAge {
+			st.Status = StatusNoData
+		} else {
+			age := res.AgeSeconds
+			st.Latest = res.Latest
+			st.HasLatest = true
+			st.FastPath = res.FastPath
+			st.AgeSeconds = &age
+			timeoutMinSec := int64(m.TimeoutMinutes) * 60
+			switch {
+			case age <= warnSec:
+				st.Status = StatusNormal
+			case age <= timeoutMinSec:
+				st.Status = StatusDelay
+			default:
+				st.Status = StatusTimeout
+			}
+		}
+	}
+	// 检测时间取该项实际完成查询的时刻
+	st.CheckedAt = time.Now().Format("2006-01-02 15:04:05")
+	c.saveResult(st)
+	return st
+}
+
+// CheckOne 单独刷新一个监控项。不占用全局 checkMu（避免整轮慢查询把单项刷新卡死），
+// 只占用该数据库连接的 e.sem 槽位；同一 ID 并发刷新合并为一次查询。
+func (c *Checker) CheckOne(ctx context.Context, id string) (MonitorStatus, error) {
+	c.singleMu.Lock()
+	if c.singleRunning == nil {
+		c.singleRunning = map[string]*singleCall{}
+	}
+	if call, ok := c.singleRunning[id]; ok {
+		c.singleMu.Unlock()
+		select {
+		case <-call.done:
+			return call.st, call.err
+		case <-ctx.Done():
+			return MonitorStatus{}, ctx.Err()
+		}
+	}
+	call := &singleCall{done: make(chan struct{})}
+	c.singleRunning[id] = call
+	c.singleMu.Unlock()
+
+	call.st, call.err = c.doCheckOne(ctx, id)
+	c.singleMu.Lock()
+	delete(c.singleRunning, id)
+	close(call.done)
+	c.singleMu.Unlock()
+	return call.st, call.err
+}
+
+func (c *Checker) doCheckOne(ctx context.Context, id string) (MonitorStatus, error) {
+	cfg := c.store.Snapshot()
+	var m *Monitor
+	for i := range cfg.Monitors {
+		if cfg.Monitors[i].ID == id {
+			m = &cfg.Monitors[i]
+			break
+		}
+	}
+	if m == nil {
+		return MonitorStatus{}, ErrMonitorNotFound
+	}
+	var conn *Connection
+	for i := range cfg.Connections {
+		if cfg.Connections[i].ID == m.ConnectionID {
+			conn = &cfg.Connections[i]
+			break
+		}
+	}
+	base := MonitorStatus{ID: m.ID, Label: m.Label, Group: m.Group, ConnectionID: m.ConnectionID, Schema: m.Schema, Table: m.Table, Column: m.Column, WarnMinutes: m.WarnMinutes, TimeoutMinutes: m.TimeoutMinutes, Enabled: m.Enabled}
+	if conn == nil {
+		base.Label = m.Label
+		if base.Label == "" {
+			base.Label = m.Table
+		}
+		base.Status = StatusError
+		base.Error = "所属数据库连接不存在"
+		base.CheckedAt = time.Now().Format("2006-01-02 15:04:05")
+		c.saveResult(base)
+		return base, nil
+	}
+	base = baseMonitorStatus(*m, *conn)
+	if !m.Enabled {
+		base.Status = "disabled"
+		base.CheckedAt = time.Now().Format("2006-01-02 15:04:05")
+		c.mu.Lock()
+		c.results[m.ID] = base
+		c.mu.Unlock()
+		return base, nil
+	}
+	cs, ok := c.store.GetConnection(m.ConnectionID)
+	if !ok {
+		base.Status = StatusError
+		base.Error = "未找到该连接的完整凭据"
+		base.CheckedAt = time.Now().Format("2006-01-02 15:04:05")
+		c.saveResult(base)
+		return base, nil
+	}
+	timeoutSec := c.store.Settings().QueryTimeoutSec
+	if timeoutSec < 5 {
+		timeoutSec = 30
+	}
+	// 单独刷新只更新该卡片结果，不直接调用 Alerter.Process（其会清理未传入项的告警状态）；
+	// 状态变化会在下一轮完整定时检测中纳入告警判断，避免误发或漏发告警。
+	return c.executeOne(ctx, *m, base, cs, timeoutSec), nil
 }
 
 // Snapshot 返回按配置顺序排列的状态列表与汇总

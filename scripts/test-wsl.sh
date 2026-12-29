@@ -9,4 +9,4 @@ export GOFLAGS=-mod=mod
 export GOCACHE="$HOME/.cache/go-build"
 cd /mnt/d/AI/gzt/freshness-hub
 go vet ./...
-go test -count=1 -v -run 'TestAlert|TestWeCom|TestBuildAlert|TestGroup' .
+go test -count=1 -v .
